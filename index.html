@@ -3,10 +3,10 @@
   <head>
     <meta charset="utf-8" />
     <meta name="referrer" content="no-referrer" />
-    <meta name="ngsl-release" content="english-speed-7" />
+    <meta name="ngsl-release" content="smooth-onset-8" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'none'; script-src 'sha256-E+boSAD0nPrlLD395JxKQU+E/MZGlXOm/Sk6F3+bxEY='; style-src 'unsafe-inline'; img-src 'self' data:; media-src blob:; base-uri 'none'; form-action 'none'; object-src 'none'; worker-src 'self'; manifest-src 'self'; connect-src 'self'"
+      content="default-src 'none'; script-src 'sha256-WdHD0IAKwnZRiTQvnKGp2q773LdeTITonCvVBxiXJTU='; style-src 'unsafe-inline'; img-src 'self' data:; media-src blob:; base-uri 'none'; form-action 'none'; object-src 'none'; worker-src 'self'; manifest-src 'self'; connect-src 'self'"
     />
     <meta
       name="viewport"
@@ -7209,16 +7209,32 @@ function warm(page, key) {
   }
   for (let i = 0; i < 4; i++) next();
 }
+// A short runway on the SAME track lets the output and pitch-preserving
+// playback settle before the attack. MPEG-2 Layer III, mono, no reservoir:
+// zero side information and spectral data produce a silent 24 ms frame.
+function quietFrames(n) {
+  const bytes = new Uint8Array(n * 120);
+  for (let i = 0; i < n; i++) bytes.set([0xff, 0xf3, 0x54, 0xc4], i * 120);
+  return bytes;
+}
+const leadIn = quietFrames(7), beforeZh = quietFrames(4), beforeEn = quietFrames(2);
 async function track(ids, key, start, finish, pitch) {
   const parts = [], starts = [];
   const data = await Promise.all(ids.map(id => pair(key, id)));
-  let time = 0;
+  let frames = 0;
   for (let i = start; i < finish; i++) {
-    const bytes = data[Math.floor(i / 4)][i % 4 === 3 ? 1 : 0];
-    starts.push(time);
+    const phase = i % 4;
+    const bytes = data[Math.floor(i / 4)][phase === 3 ? 1 : 0];
+    const pad = i === start ? leadIn : phase === 3 ? beforeZh : phase === 0 ? beforeEn : null;
+    starts.push(frames * 0.024);
+    if (pad) {
+      parts.push(pad);
+      frames += pad.length / 120;
+    }
     parts.push(bytes);
-    time += bytes.length / 120 * 0.024;
+    frames += bytes.length / 120;
   }
+  const time = frames * 0.024;
   const mp3 = new Blob(parts, { type: 'audio/mpeg' });
   if (pitch === 1) return { blob: mp3, starts, time };
   // Adjust only the Mandarin sections before playback. Offline decoding
@@ -7230,7 +7246,7 @@ async function track(ids, key, start, finish, pitch) {
   const input = buffer.getChannelData(0);
   const out = new Float32Array(Math.ceil(input.length * 1.1));
   let written = 0;
-  for (let j = 0; j < parts.length; j++) {
+  for (let j = 0; j < starts.length; j++) {
     const a = Math.round(starts[j] * buffer.sampleRate);
     const b = Math.min(input.length, Math.round((starts[j+1] ?? time) * buffer.sampleRate));
     starts[j] = written / buffer.sampleRate;
@@ -7249,24 +7265,32 @@ const mandarin = {
     try {
       const {blob, starts, time} = await track(ids, key, start, finish, pitch);
       if (!callbacks.current()) return;
-      // Use media time, including any Mandarin pitch edits, rather than
-      // counting elapsed wall-clock seconds. Resumes can start on any step.
-      let index = 0;
-      function indexAt(seconds) {
-        while (index > 0 && seconds < starts[index]) index--;
-        while (index + 1 < starts.length && seconds >= starts[index + 1]) index++;
-        return start + index;
+      // Use the measured quiet tails of the packs for rate changes. Don't
+      // advance the displayed word or resume cursor until the actual step.
+      // Keep segment zero as-is, even when resuming directly into Mandarin.
+      const changes = starts.map((at, i) => {
+        if (!i) return 0;
+        const phase = (start + i) % 4;
+        return at - (phase === 3 ? 0.048 : phase === 0 ? 0.120 : 0);
+      });
+      let index = 0, rateIndex = 0;
+      function indexAt(seconds, marks, cursor) {
+        while (cursor > 0 && seconds < marks[cursor]) cursor--;
+        while (cursor + 1 < marks.length && seconds >= marks[cursor + 1]) cursor++;
+        return cursor;
       }
       playMedia(blob, {
         ...callbacks,
         rateAt(seconds) {
-          return indexAt(seconds) % 4 === 3 ? 1 : speed();
+          rateIndex = indexAt(seconds, changes, rateIndex);
+          return (start + rateIndex) % 4 === 3 ? 1 : speed();
         },
         progress(seconds) {
-          callbacks.step?.(indexAt(seconds));
+          index = indexAt(seconds, starts, index);
+          callbacks.step?.(start + index);
         },
         nextBoundary() {
-          return starts[index + 1] ?? time;
+          return Math.min(changes[rateIndex + 1] ?? time, starts[index + 1] ?? time);
         },
         expected: time,
       });
@@ -7338,7 +7362,9 @@ function unlock() {
   playbackRoute();
   if (job || sourceURL) return;
   try {
-    setSource(asWave(new Float32Array(800), 16000));
+    // Prime the same codec and sample rate as the continuous speech track.
+    if (player.defaultPlaybackRate !== 1) player.defaultPlaybackRate = 1;
+    setSource(new Blob([leadIn], { type: 'audio/mpeg' }));
     const first = sourceURL;
     const release = () => { if (!job && first === sourceURL) clearAudio(); };
     player.onended = release;
@@ -7347,7 +7373,6 @@ function unlock() {
 }
 function setSpeed(speed) {
   // Do not reset the audio pipeline for every progress event.
-  if (player.defaultPlaybackRate !== speed) player.defaultPlaybackRate = speed;
   if (player.playbackRate !== speed) player.playbackRate = speed;
 }
 function playMedia(blob, handlers) {
@@ -7389,6 +7414,8 @@ function playMedia(blob, handlers) {
     watch = setTimeout(tick, Math.max(8, Math.min(65, remaining * 1000)));
   }
   try {
+    const initial = handlers.rateAt(0);
+    if (player.defaultPlaybackRate !== initial) player.defaultPlaybackRate = initial;
     setSource(blob);
     player.onplaying = checkProgress;
     player.ontimeupdate = checkProgress;
@@ -7412,7 +7439,7 @@ function playMedia(blob, handlers) {
       clearAudio();
       handlers.done();
     };
-    setSpeed(handlers.rateAt(0));
+    setSpeed(initial);
     player.play()?.catch(fail);
     if (current()) tick();
   } catch (error) { fail(error); }

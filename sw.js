@@ -1,8 +1,8 @@
-const cacheName="ngsl16-8ba7a91a3e9fd64";
+const cacheName="ngsl16-36aac4d9a9aed7f";
 const base = new URL('./',self.location.href);
 const page = base.href;
 const staticFiles = ['manifest.webmanifest','icon-180.png','icon-512.png','resources/pair-m4.mp3','resources/pair-f4.mp3'].map(p=>new URL(p,base).href);
-const valid = async res => res.ok && !res.redirected && (await res.clone().text()).includes('content="english-speed-7"');
+const valid = async res => res.ok && !res.redirected && (await res.clone().text()).includes('content="smooth-onset-8"');
 self.addEventListener('install',event=>{
   event.waitUntil((async()=>{
     const cache = await caches.open(cacheName);
